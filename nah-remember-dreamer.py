@@ -46,7 +46,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://human:@localhost/notahuma
 # Name the routing ALIAS, not a raw model. Bifrost's policy resolves
 # "nah-remember-dreamer" to free primary -> free -> free -> deepseek-v4-flash LAST.
 # Was "deepseek-v4-flash" (raw PAID), which bypassed the policy and billed on every run.
-LLM_MODEL = os.getenv("DREAMER_LLM_MODEL", "nah-memory-combo")
+LLM_MODEL = os.getenv("DREAMER_LLM_MODEL", "nah-services-combo")
 
 
 class DreamingPipeline:
