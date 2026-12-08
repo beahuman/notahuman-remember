@@ -95,7 +95,12 @@ class DreamerDaemon:
             if resp.status_code == 200:
                 data = resp.json()
                 if "data" in data and len(data["data"]) > 0:
-                    return data["data"][0]["embedding"]
+                    embedding = data["data"][0]["embedding"]
+                    if len(embedding) == EMBEDDING_DIM:
+                        return embedding
+                    logger.warning(
+                        f"Embedding dim {len(embedding)} != {EMBEDDING_DIM}; discarding vector"
+                    )
         except Exception as e:
             logger.debug(f"Local embedding server unavailable ({e}); proceeding without vector")
         return None
