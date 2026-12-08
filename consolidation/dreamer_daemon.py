@@ -49,7 +49,7 @@ logging.basicConfig(
 logger = logging.getLogger("nah-dreamer-daemon")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://human:@localhost/notahuman")
-LOCAL_EMBED_URL = os.getenv("LOCAL_EMBED_URL", "http://127.0.0.1:52343/embed")
+LOCAL_EMBED_URL = os.getenv("LOCAL_EMBED_URL", "http://127.0.0.1:52343/v1/embeddings")
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "1024"))
 SYNTHESIZER_MODEL = os.getenv("SYNTHESIZER_MODEL", "qwen2.5-1.5b-instruct")
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "qwen2.5-coder-7b-instruct")
@@ -91,11 +91,11 @@ class DreamerDaemon:
         if not self.http_client:
             return None
         try:
-            resp = await self.http_client.post(self.embed_url, json={"text": text})
+            resp = await self.http_client.post(self.embed_url, json={"input": [text]})
             if resp.status_code == 200:
                 data = resp.json()
-                if "embedding" in data and len(data["embedding"]) == EMBEDDING_DIM:
-                    return data["embedding"]
+                if "data" in data and len(data["data"]) > 0:
+                    return data["data"][0]["embedding"]
         except Exception as e:
             logger.debug(f"Local embedding server unavailable ({e}); proceeding without vector")
         return None

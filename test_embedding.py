@@ -26,22 +26,19 @@ try:
 except Exception as e:
     print(f"Connection Error: {e}")
 
-# Test Bifrost gateway
-print("\n=== Testing Bifrost Gateway ===")
+# Test hosted gateway → local embed-server (dead hosted route replaced by M9)
+print("\n=== Testing local embed-server (bge-m3) ===")
 try:
     resp = httpx.post(
-        "http://localhost:4000/embeddings",
-        headers={
-            "Authorization": f"Bearer {os.getenv('NAH_MODEL_GATEWAY_KEY', '')}",
-            "Content-Type": "application/json",
-        },
-        json={"model": "embedding-primary", "input": "test"},
+        os.getenv("NAH_EMBED_URL", "http://127.0.0.1:52343") + "/v1/embeddings",
+        headers={"Content-Type": "application/json"},
+        json={"model": "local/bge-m3", "input": "test"},
         timeout=30,
     )
     data = resp.json()
     if "data" in data:
         dims = len(data["data"][0]["embedding"])
-        print(f"SUCCESS: embedding-primary returns {dims} dimensions")
+        print(f"SUCCESS: local/bge-m3 returns {dims} dimensions")
     else:
         print(f"Error: {json.dumps(data, indent=2)}")
 except Exception as e:

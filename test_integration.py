@@ -37,12 +37,9 @@ async def test_all():
         import httpx
 
         response = httpx.post(
-            os.getenv("NAH_MODEL_GATEWAY_URL", "http://localhost:4000") + "/v1/embeddings",
-            headers={
-                "Authorization": f"Bearer {os.getenv('NAH_MODEL_GATEWAY_KEY', '')}",
-                "Content-Type": "application/json",
-            },
-            json={"model": "embedding-primary", "input": "integration test"},
+            os.getenv("NAH_EMBED_URL", "http://127.0.0.1:52343") + "/v1/embeddings",
+            headers={"Content-Type": "application/json"},
+            json={"model": "local/bge-m3", "input": "integration test"},
             timeout=30.0,
         )
         data = response.json()
