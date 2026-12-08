@@ -147,6 +147,64 @@ class DreamerDaemon:
 
         return episodes
 
+    async def fetch_recent_memory_episodes(
+        self, limit: int = 20, lookback_hours: int = 72
+    ) -> List[Dict[str, Any]]:
+        """Synthesize episode records from recent high-signal semantic_memories when closed episodes are absent."""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+        async with self.pool.acquire() as conn:
+            mem_rows = await conn.fetch(
+                """
+                SELECT id, agent_id, content, category, metadata, created_at
+                FROM nah_remember.semantic_memories
+                WHERE created_at >= $1
+                  AND (
+                    category IN ('systemic', 'milestone', 'agent_memory_pruned', 'lesson', 'incident')
+                    OR COALESCE(importance_score, 0) >= 7.0
+                  )
+                ORDER BY created_at DESC
+                LIMIT $2
+                """,
+                cutoff,
+                limit,
+            )
+        synthetic: List[Dict[str, Any]] = []
+        for r in mem_rows:
+            cat = r["category"] or "semantic"
+            content = (r["content"] or "").strip()
+            synthetic.append(
+                {
+                    "id": r["id"],
+                    "session_id": f"mem-{str(r['id'])[:8]}",
+                    "task_type": cat,
+                    "agent_id": r["agent_id"] or "uno",
+                    "hunt_context": None,
+                    "pressure": 0.0,
+                    "title": content[:80],
+                    "goal": f"Consolidate {cat} memory",
+                    "outcome": "success",
+                    "narrative": content,
+                    "retrospective": content,
+                    "metadata": r["metadata"] or {},
+                    "created_at": r["created_at"],
+                    "ended_at": r["created_at"],
+                    "events": [
+                        {
+                            "event_index": 0,
+                            "event_type": "observation",
+                            "description": content[:300],
+                            "causal_parent_id": None,
+                            "tool_name": "nah_remember_add",
+                            "tool_input": None,
+                            "tool_result": "recorded",
+                            "metadata": {"source": "semantic_memories", "category": cat},
+                            "created_at": r["created_at"],
+                        }
+                    ],
+                }
+            )
+        return synthetic
+
     @staticmethod
     def _score_episode(ep: Dict[str, Any]) -> int:
         """Derive discrete performance/recall score r in {1..5} from measured episode telemetry."""
@@ -429,7 +487,11 @@ class DreamerDaemon:
         logger.info(f"Starting consolidation cycle (dry_run={dry_run}, limit={limit})")
         episodes = await self.fetch_episodes(limit=limit)
         if not episodes:
-            logger.info("No completed episodes found in lookback window; cycle complete")
+            episodes = await self.fetch_recent_memory_episodes(limit=limit)
+        if not episodes:
+            logger.info(
+                "No completed episodes or recent high-signal memories found; cycle complete"
+            )
             return {
                 "success": True,
                 "episodes_analyzed": 0,

@@ -125,6 +125,32 @@ async def test_dreamer_dry_run_cycle():
         await daemon.cleanup()
 
 
+def test_synthetic_memory_episode_synthesis():
+    daemon = DreamerDaemon(db_url=DATABASE_URL)
+    fake_ep = {
+        "id": "mem-1",
+        "session_id": "mem-1",
+        "task_type": "systemic",
+        "agent_id": "uno",
+        "pressure": 0.0,
+        "title": "M9 Systemic Pattern",
+        "goal": "Consolidate systemic memory",
+        "outcome": "success",
+        "narrative": "Never skip live canary verification across all 12 profiles.",
+        "retrospective": "Always run 12/12 canary + Vero audit.",
+        "events": [
+            {
+                "event_index": 0,
+                "event_type": "observation",
+                "description": "Verified 12/12 profiles",
+                "tool_name": "nah_remember_add",
+            }
+        ],
+    }
+    synth = daemon.synthesize_candidates([fake_ep])
+    assert "candidate" in synth and "ledger" in synth and len(synth["observations"]) == 1
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("Running Dreamer Daemon Consolidation Test Suite")
