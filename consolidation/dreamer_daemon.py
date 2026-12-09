@@ -55,6 +55,15 @@ SYNTHESIZER_MODEL = os.getenv("SYNTHESIZER_MODEL", "qwen2.5-1.5b-instruct")
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", "qwen2.5-coder-7b-instruct")
 
 
+def _is_error_event(ev: Dict[str, Any]) -> bool:
+    """Classify an episode event as an error/failure signal (including recovered errors)."""
+    return bool(
+        ev.get("event_type") in ("error", "failure", "timeout", "retry")
+        or (ev.get("details") and "error" in str(ev["details"]).lower())
+        or (ev.get("metadata") and "error" in str(ev["metadata"]).lower())
+    )
+
+
 class DreamerDaemon:
     """Offline consolidation daemon executing certified Bayesian & conservation sieves."""
 
@@ -163,10 +172,12 @@ class DreamerDaemon:
                 SELECT id, agent_id, content, category, metadata, created_at
                 FROM nah_remember.semantic_memories
                 WHERE created_at >= $1
-                  AND (
-                    category IN ('systemic', 'milestone', 'agent_memory_pruned', 'lesson', 'incident')
-                    OR COALESCE(importance_score, 0) >= 7.0
-                  )
+                AND archived = FALSE
+                AND tx_until IS NULL
+                AND (
+                  category IN ('systemic', 'milestone', 'agent_memory_pruned', 'lesson', 'incident')
+                  OR COALESCE(importance_score, 0) >= 7.0
+                )
                 ORDER BY created_at DESC
                 LIMIT $2
                 """,
@@ -230,6 +241,95 @@ class DreamerDaemon:
         if pressure > 0.75:
             score -= 1
         return max(1, min(5, score))
+
+    @staticmethod
+    def _normalize_pattern(pat: str) -> str:
+        """Normalize a failure pattern for stable, collision-resistant hashing.
+
+        Collapses whitespace and lower-cases so semantically identical error
+        strings (varying case/trailing whitespace) map to the same hash key.
+        """
+        return " ".join(str(pat).split()).lower()
+
+    @staticmethod
+    def _consensus_tool_subsequence(eps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Synthesize a consensus tool subsequence across multiple episodes.
+
+        Instead of mirroring only the first episode, derive the sequence of
+        tools that appears most frequently across ALL episodes in the group
+        (majority-vote over ordered tool positions), so the distilled playbook
+        reflects recurring behavior rather than a single trajectory.
+        """
+        if not eps:
+            return []
+
+        # Collect ordered tool-name sequences from every episode
+        sequences: List[List[str]] = []
+        for ep in eps:
+            seq = [ev["tool_name"] for ev in ep.get("events", []) if ev.get("tool_name")]
+            if seq:
+                sequences.append(seq)
+
+        if not sequences:
+            return []
+
+        if len(sequences) == 1:
+            consensus = sequences[0]
+        else:
+            # Consensus subsequence: longest common subsequence (LCS) across all
+            # episode sequences. LCS captures the shared, recurring tool order.
+            consensus = sequences[0]
+            for seq in sequences[1:]:
+                consensus = DreamerDaemon._lcs(consensus, seq)
+
+        # Fall back to the primary episode's sequence when no shared subsequence
+        # survives (disjoint episodes share nothing) so a playbook still forms.
+        if not consensus:
+            consensus = sequences[0]
+
+        # Reconstruct step descriptors from the first episode that carried each tool
+        tool_descriptions: Dict[str, str] = {}
+        for ep in eps:
+            for ev in ep.get("events", []):
+                tool = ev.get("tool_name")
+                if tool and tool not in tool_descriptions and ev.get("description"):
+                    tool_descriptions[tool] = ev.get("description", "")
+
+        steps = []
+        for tool in consensus:
+            steps.append(
+                {
+                    "tool": tool,
+                    "description": tool_descriptions.get(tool, ""),
+                    "expected_outcome": "success",
+                }
+            )
+        return steps
+
+    @staticmethod
+    def _lcs(a: List[str], b: List[str]) -> List[str]:
+        """Longest common subsequence of two token lists (order-preserving)."""
+        m, n = len(a), len(b)
+        dp = [[0] * (n + 1) for _ in range(m + 1)]
+        for i in range(1, m + 1):
+            for j in range(1, n + 1):
+                if a[i - 1] == b[j - 1]:
+                    dp[i][j] = dp[i - 1][j - 1] + 1
+                else:
+                    dp[i][j] = max(dp[i - 1][j], dp[i][j - 1])
+
+        result: List[str] = []
+        i, j = m, n
+        while i > 0 and j > 0:
+            if a[i - 1] == b[j - 1]:
+                result.append(a[i - 1])
+                i -= 1
+                j -= 1
+            elif dp[i - 1][j] >= dp[i][j - 1]:
+                i -= 1
+            else:
+                j -= 1
+        return result[::-1]
 
     @staticmethod
     def _score_constraint_observation(ep: Dict[str, Any], pat: str) -> int:
@@ -349,18 +449,9 @@ class DreamerDaemon:
             task_groups.setdefault(tt, []).append(ep)
 
         for task_type, eps in task_groups.items():
-            # Build sequence of tools / key beats
+            # Build consensus tool subsequence across ALL episodes in the group
             primary_ep = eps[0]
-            steps = []
-            for ev in primary_ep.get("events", []):
-                if ev.get("tool_name"):
-                    steps.append(
-                        {
-                            "tool": ev["tool_name"],
-                            "description": ev.get("description", ""),
-                            "expected_outcome": "success",
-                        }
-                    )
+            steps = self._consensus_tool_subsequence(eps)
 
             if steps:
                 proc_mid = f"proc-{task_type}"
@@ -384,22 +475,27 @@ class DreamerDaemon:
 
         # 2. Extract recurring negative constraints from failed episodes
         failed_episodes = [ep for ep in episodes if ep.get("outcome") in ("failure", "aborted")]
-        failure_patterns: Dict[str, List[Dict[str, Any]]] = {}
+        # normalized_key -> {"display": original_pattern, "episodes": [...]}
+        failure_patterns: Dict[str, Dict[str, Any]] = {}
 
         for ep in failed_episodes:
             for ev in ep.get("events", []):
-                if (
-                    ev.get("event_type") in ("error", "failure", "timeout")
-                    or (ev.get("details") and "error" in str(ev["details"]).lower())
-                    or (ev.get("metadata") and "error" in str(ev["metadata"]).lower())
-                ):
-                    pattern_key = ev.get("description") or ev.get("tool_name") or "general_error"
-                    failure_patterns.setdefault(pattern_key[:100], []).append(ep)
+                if _is_error_event(ev):
+                    raw_pattern = ev.get("description") or ev.get("tool_name") or "general_error"
+                    # Normalize for dedup/hashing so case/whitespace variants collide,
+                    # while retaining the original string for human-readable display.
+                    normalized_key = self._normalize_pattern(raw_pattern)[:100]
+                    entry = failure_patterns.setdefault(
+                        normalized_key, {"display": raw_pattern, "episodes": []}
+                    )
+                    entry["episodes"].append(ep)
 
-        for pat, eps in failure_patterns.items():
-            # Deterministic SHA-256 for stable IDs across restarts and processes
-            hash_suffix = hashlib.sha256(pat.encode("utf-8")).hexdigest()[:12]
+        for norm_key, entry in failure_patterns.items():
+            # Deterministic SHA-256 over the NORMALIZED pattern for stable, collision-free IDs
+            hash_suffix = hashlib.sha256(norm_key.encode("utf-8")).hexdigest()[:12]
             con_mid = f"const-{hash_suffix}"
+            pat = entry["display"]
+            eps = entry["episodes"]
             candidate_constraints.append(
                 {
                     "memory_id": con_mid,
@@ -411,6 +507,39 @@ class DreamerDaemon:
                 }
             )
             # Derive discrete evidence score stream from failure telemetry
+            observations[con_mid] = [self._score_constraint_observation(ep, pat) for ep in eps]
+            deltas[con_mid] = Decimal("-0.5")
+
+        # 3. Extract recovered errors from SUCCESS episodes (lower-severity signal)
+        recovered_patterns: Dict[str, Dict[str, Any]] = {}
+        for ep in successful_episodes:
+            for ev in ep.get("events", []):
+                if _is_error_event(ev):
+                    raw_pattern = ev.get("description") or ev.get("tool_name") or "general_error"
+                    normalized_key = self._normalize_pattern(raw_pattern)[:100]
+                    entry = recovered_patterns.setdefault(
+                        normalized_key, {"display": raw_pattern, "episodes": []}
+                    )
+                    entry["episodes"].append(ep)
+
+        for norm_key, entry in recovered_patterns.items():
+            # Skip patterns already captured as blocking failure constraints
+            if norm_key in failure_patterns:
+                continue
+            hash_suffix = hashlib.sha256(norm_key.encode("utf-8")).hexdigest()[:12]
+            con_mid = f"const-recovered-{hash_suffix}"
+            pat = entry["display"]
+            eps = entry["episodes"]
+            candidate_constraints.append(
+                {
+                    "memory_id": con_mid,
+                    "pattern": pat,
+                    "trigger_context": eps[0].get("hunt_context", ""),
+                    "severity": "recovered",
+                    "evidence_count": len(eps),
+                    "episodes": eps,
+                }
+            )
             observations[con_mid] = [self._score_constraint_observation(ep, pat) for ep in eps]
             deltas[con_mid] = Decimal("-0.5")
 

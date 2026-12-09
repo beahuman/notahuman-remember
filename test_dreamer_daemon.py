@@ -151,6 +151,107 @@ def test_synthetic_memory_episode_synthesis():
     assert "candidate" in synth and "ledger" in synth and len(synth["observations"]) == 1
 
 
+def test_multi_episode_consensus_subsequence():
+    """W3A.1: consensus tool subsequence must reflect shared tools across episodes, not just eps[0]."""
+    daemon = DreamerDaemon()
+    episodes = [
+        {
+            "id": uuid.uuid4(),
+            "task_type": "deploy_service",
+            "hunt_context": "launchd",
+            "outcome": "success",
+            "narrative": "ep0",
+            "events": [
+                {"tool_name": "write_file", "description": "Write plist"},
+                {"tool_name": "run_command", "description": "launchctl load"},
+                {"tool_name": "verify", "description": "plutil lint"},
+            ],
+        },
+        {
+            "id": uuid.uuid4(),
+            "task_type": "deploy_service",
+            "hunt_context": "launchd",
+            "outcome": "success",
+            "narrative": "ep1",
+            "events": [
+                {"tool_name": "write_file", "description": "Write plist"},
+                {"tool_name": "run_command", "description": "launchctl load"},
+            ],
+        },
+    ]
+    synth = daemon.synthesize_candidates(episodes)
+    proc = synth["candidate"]["procedures"][0]
+    tools = [s["tool"] for s in proc["steps"]]
+    # Consensus (LCS) is the shared [write_file, run_command]; ep0's trailing 'verify' is dropped.
+    assert tools == ["write_file", "run_command"], f"expected consensus tools, got {tools}"
+
+
+def test_normalized_failure_pattern_hashing():
+    """W3A.1: case/whitespace variants of a failure pattern must hash to the same memory_id."""
+    daemon = DreamerDaemon()
+    base = {
+        "id": uuid.uuid4(),
+        "task_type": "git_push",
+        "hunt_context": "branch_guard",
+        "outcome": "failure",
+    }
+    ep_a = {
+        **base,
+        "id": uuid.uuid4(),
+        "events": [
+            {
+                "tool_name": "run_command",
+                "event_type": "error",
+                "description": "Direct push blocked",
+            }
+        ],
+    }
+    ep_b = {
+        **base,
+        "id": uuid.uuid4(),
+        "events": [
+            {
+                "tool_name": "run_command",
+                "event_type": "error",
+                "description": "  direct   PUSH blocked ",
+            }
+        ],
+    }
+    synth_a = daemon.synthesize_candidates([ep_a])
+    synth_b = daemon.synthesize_candidates([ep_b])
+    mid_a = synth_a["candidate"]["constraints"][0]["memory_id"]
+    mid_b = synth_b["candidate"]["constraints"][0]["memory_id"]
+    assert mid_a == mid_b, f"normalized hashing failed: {mid_a} != {mid_b}"
+
+
+def test_recovered_error_extraction_from_success():
+    """W3A.1: success episodes that contain an error event should yield a 'recovered' constraint."""
+    daemon = DreamerDaemon()
+    episodes = [
+        {
+            "id": uuid.uuid4(),
+            "task_type": "deploy_service",
+            "hunt_context": "launchd",
+            "outcome": "success",
+            "narrative": "recovered from a transient error",
+            "events": [
+                {"tool_name": "run_command", "description": "launchctl load"},
+                {
+                    "tool_name": "run_command",
+                    "event_type": "error",
+                    "description": "port already bound",
+                },
+                {"tool_name": "run_command", "description": "retry after unload"},
+            ],
+        },
+    ]
+    synth = daemon.synthesize_candidates(episodes)
+    constraints = synth["candidate"]["constraints"]
+    recovered = [c for c in constraints if c["severity"] == "recovered"]
+    assert len(recovered) == 1, f"expected 1 recovered constraint, got {constraints}"
+    assert "port already bound" in recovered[0]["pattern"]
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("Running Dreamer Daemon Consolidation Test Suite")
