@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from consolidation.evidence_sufficiency import sufficient, SPRTAccumulator
 from consolidation.ledger import make_event_id
+from consolidation.stale_sweep import run_stale_sweep
 from consolidation.trial_balance import check_blast_radius, DEFAULT_SEALED_ANCHORS
 from consolidation.wake_gate import evaluate_wake_gate, EXPECTED_PRODUCER, neural_judge_probe
 
@@ -835,19 +836,36 @@ async def main():
     parser.add_argument(
         "--daemon", action="store_true", help="Run continuously as background daemon"
     )
+    parser.add_argument(
+        "--sweep-apply",
+        action="store_true",
+        help="Apply the bitemporal stale-memory sweep (default: dry-run report)",
+    )
     args = parser.parse_args()
 
     daemon = DreamerDaemon()
     await daemon.setup()
+
+    async def _run_sweep(res: Dict[str, Any]) -> None:
+        # M10-P3b / W3B.3: bitemporal stale-memory sweep runs as part of the 03:00 cycle.
+        try:
+            res["sweep"] = await run_stale_sweep(
+                db_url=daemon.db_url, apply=args.sweep_apply, limit=args.limit
+            )
+        except Exception as sweep_err:  # noqa: BLE001 — sweep must never break the dreamer
+            logger.warning(f"stale sweep skipped: {sweep_err}")
+            res["sweep"] = {"error": str(sweep_err)}
 
     try:
         if args.daemon:
             logger.info(f"Running Dreamer daemon in continuous loop (interval: {args.interval}s)")
             while True:
                 await daemon.run_consolidation_cycle(dry_run=args.dry_run, limit=args.limit)
+                await _run_sweep({})
                 await asyncio.sleep(args.interval)
         else:
             res = await daemon.run_consolidation_cycle(dry_run=args.dry_run, limit=args.limit)
+            await _run_sweep(res)
             print(json.dumps(res, indent=2))
     finally:
         await daemon.cleanup()

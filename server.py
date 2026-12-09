@@ -24,8 +24,9 @@ Tables:
 import asyncio
 import json
 import os
+import re
 import sys
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import logging
 from datetime import datetime
 import uuid
@@ -83,6 +84,67 @@ COMMAND_TIMEOUT = float(os.getenv("NAH_REMEMBER_COMMAND_TIMEOUT", "30"))
 # high concurrency and subagent swarms (nah-guild) never exhaust PostgreSQL's max_connections.
 POOL_MIN_SIZE = int(os.getenv("NAH_REMEMBER_POOL_MIN", "1"))
 POOL_MAX_SIZE = int(os.getenv("NAH_REMEMBER_POOL_MAX", "3"))
+
+# ==================== BITEMPORAL ARRIVAL PATH (M10-P3b / W3B.2) ====================
+# When a new semantic memory arrives, it may CONFIRM, SUPERSEDE, or CONTRADICT an
+# existing active fact. The Arrival Path classifies the arrival against the nearest
+# live near-duplicate (vector cosine similarity on the active-bitemporal slice) and,
+# when close enough, defers the verdict to local decider-4b (:52347) — $0 cloud.
+# Fail-open: if the decider is unreachable, classification falls back to NEW (the
+# pre-bitemporal behavior) so memory writes are never blocked by a missing local model.
+DECIDER_URL = os.getenv("NAH_DECIDER_URL", "http://127.0.0.1:52347")
+DECIDER_MODEL = os.getenv("NAH_DECIDER_MODEL", "decider-4b")
+DECIDER_TIMEOUT_S = float(os.getenv("NAH_DECIDER_TIMEOUT_S", "5.0"))
+# Cosine-similarity floor at which an existing row is considered a candidate duplicate
+# worth sending to the decider. Below this, the arrival is treated as NEW.
+ARRIVAL_SIMILARITY_THRESHOLD = float(os.getenv("NAH_ARRIVAL_SIMILARITY", "0.90"))
+ARRIVAL_VERDICTS = ("NEW", "CONFIRM", "SUPERSEDE", "CONTRADICT")
+
+
+def parse_arrival_verdict(text: str) -> str:
+    """Parse a decider-4b Arrival verdict into one of NEW|CONFIRM|SUPERSEDE|CONTRADICT.
+
+    Pure and deterministic so the hermetic suite can lock the classifier contract without
+    a live model. Unrecognized output defaults to NEW (fail-open to the plain-insert path).
+    Word-boundary matching keeps the exact verdict ``NEW`` from swallowing ``newer`` /
+    ``news``, which map to SUPERSEDE / NEW respectively via the synonym fallback.
+    """
+    if not text:
+        return "NEW"
+    upper = text.strip().upper()
+    for verdict in ARRIVAL_VERDICTS:
+        if re.search(rf"\b{verdict}\b", upper):
+            return verdict
+    # tolerate a bare "same"/"reinforce"/"confirm" and "replace"/"outdated"/"conflict" synonyms
+    if any(tok in upper for tok in ("SAME", "REINFORC", "DUPLICATE", "AGREE", "MATCH")):
+        return "CONFIRM"
+    if any(tok in upper for tok in ("REPLACE", "OUTDATED", "SUPERSEDE", "NEWER", "OVERRIDE")):
+        return "SUPERSEDE"
+    if any(tok in upper for tok in ("CONFLICT", "CONTRADICT", "DISAGREE", "OPPOSE")):
+        return "CONTRADICT"
+    return "NEW"
+
+
+def _build_arrival_prompt(existing_content: str, incoming_content: str, similarity: float) -> str:
+    """Construct the decider-4b classification prompt for a near-duplicate arrival.
+
+    Uses a forced single-token output contract (max_tokens=8 in the caller) because the
+    4b decider otherwise rambles; the returned verdict word is parsed back with
+    ``parse_arrival_verdict``.
+    """
+    return (
+        "You are a bitemporal memory classifier. Classify the relationship between an "
+        "incoming fact and an existing stored fact.\n\n"
+        f'Existing fact:\n"""{existing_content[:1200]}"""\n\n'
+        f'Incoming fact:\n"""{incoming_content[:1200]}"""\n\n'
+        f"Cosine similarity: {similarity:.4f}\n\n"
+        "Choose the single word that best describes the relationship:\n"
+        "- CONFIRM if the incoming fact agrees with and reinforces the existing fact.\n"
+        "- SUPERSEDE if the incoming fact is a newer/corrected version that replaces it.\n"
+        "- CONTRADICT if the incoming fact directly conflicts with the existing fact.\n"
+        "- NEW if the two facts are actually distinct and should coexist.\n\n"
+        "Output only the single word, nothing else."
+    )
 
 
 class NahMemoryMCPServer:
@@ -255,6 +317,205 @@ class NahMemoryMCPServer:
         """Format embedding as PostgreSQL vector string."""
         normalized = self._normalize_embedding(embedding)
         return f"[{','.join(str(x) for x in normalized)}]"
+
+    # ==================== BITEMPORAL ARRIVAL PATH (M10-P3b / W3B.2) ====================
+
+    async def _decide_arrival(
+        self, existing_content: str, incoming_content: str, similarity: float
+    ) -> str:
+        """Ask local decider-4b (:52347) to classify a near-duplicate arrival.
+
+        Fails open to NEW on any transport/model error so memory writes are never blocked
+        by a missing local model.
+        """
+        prompt = _build_arrival_prompt(existing_content, incoming_content, similarity)
+        body = {
+            "model": DECIDER_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 8,
+            "temperature": 0.0,
+        }
+        try:
+            resp = await self.http_client.post(
+                f"{DECIDER_URL}/v1/chat/completions",
+                json=body,
+                timeout=DECIDER_TIMEOUT_S,
+            )
+            if resp.status_code != 200:
+                logger.debug(
+                    f"decider-4b arrival probe returned {resp.status_code}; fail-open to NEW"
+                )
+                return "NEW"
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"] or ""
+            return parse_arrival_verdict(content)
+        except Exception as e:  # noqa: BLE001 — fail-open is the contract
+            logger.debug(f"decider-4b arrival probe unavailable ({e}); fail-open to NEW")
+            return "NEW"
+
+    async def _arrival_classify(
+        self, conn: Any, content: str, embedding_str: str
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Classify an incoming memory against the active-bitemporal near-duplicate set.
+
+        Returns ``(verdict, existing_row)`` where verdict is one of NEW|CONFIRM|SUPERSEDE|
+        CONTRADICT. NEW returns ``(NEW, None)``. The nearest live row is found by cosine
+        similarity against the embedding; only rows above the similarity threshold are sent
+        to the decider. The whole method is fail-open: any schema drift (pre-004 columns),
+        transport error, or unexpected row shape degrades to NEW so a memory write is never
+        blocked by the Arrival probe.
+        """
+        try:
+            existing = await conn.fetchrow(
+                """
+                SELECT id, content, reinforcement_score, importance_score,
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM nah_remember.semantic_memories
+                WHERE archived = FALSE
+                  AND tx_until IS NULL
+                  AND embedding IS NOT NULL
+                ORDER BY embedding <=> $1::vector
+                LIMIT 1
+                """,
+                embedding_str,
+            )
+            if not existing:
+                return "NEW", None
+
+            similarity = float(existing.get("similarity") or 0.0)
+            if similarity < ARRIVAL_SIMILARITY_THRESHOLD:
+                return "NEW", None
+
+            verdict = await self._decide_arrival(existing.get("content") or "", content, similarity)
+            if verdict == "NEW":
+                return "NEW", None
+            return verdict, dict(existing)
+        except Exception as e:  # noqa: BLE001 — fail-open is the contract
+            logger.debug(f"arrival near-duplicate scan skipped ({e}); fail-open NEW")
+            return "NEW", None
+
+    async def _apply_arrival(
+        self,
+        conn: Any,
+        verdict: str,
+        existing: Dict[str, Any],
+        content: str,
+        user_id: str,
+        agent_id: Optional[str],
+        memory_type: Optional[str],
+        category: Optional[str],
+        tags_arr: List[str],
+        metadata_json: str,
+        importance_score: float,
+        embedding_str: str,
+    ) -> Dict:
+        """Apply a non-NEW bitemporal Arrival verdict (CONFIRM | SUPERSEDE | CONTRADICT).
+
+        * CONFIRM    — reinforce the existing row (bump reinforcement_score, access_count);
+                      no new row is written.
+        * SUPERSEDE  — insert the new row, then close the old row's transaction-time and
+                      valid-time intervals and point ``superseded_by`` at the new row.
+        * CONTRADICT — insert the new row, close the old row (superseded_by), and dual-write
+                      a negative_constraint recording the contradiction.
+        """
+        existing_id = existing["id"]
+
+        if verdict == "CONFIRM":
+            await conn.execute(
+                """
+                UPDATE nah_remember.semantic_memories
+                SET reinforcement_score = LEAST(reinforcement_score + 0.1, 1.0),
+                    access_count = access_count + 1,
+                    last_retrieved_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = $1
+                """,
+                existing_id,
+            )
+            logger.info(f"Arrival CONFIRM: reinforced existing memory {existing_id}")
+            return {
+                "success": True,
+                "memory_id": str(existing_id),
+                "arrival_verdict": "CONFIRM",
+                "user_id": user_id,
+                "has_embedding": True,
+            }
+
+        # SUPERSEDE / CONTRADICT both write the new row, then retire the old row.
+        new_id = uuid.uuid4()
+        await conn.execute(
+            """
+            INSERT INTO nah_remember.semantic_memories
+            (id, user_id, agent_id, content, memory_type, category,
+             tags, metadata, importance_score, embedding, retrieval_count,
+             reinforcement_score, valid_from, tx_from)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10::vector, 0, 0.0, NOW(), NOW())
+            """,
+            new_id,
+            user_id,
+            agent_id,
+            content,
+            memory_type,
+            category,
+            tags_arr,
+            metadata_json,
+            importance_score,
+            embedding_str,
+        )
+        # Close the superseded/contradicted row: transaction-time AND valid-time both end now.
+        await conn.execute(
+            """
+            UPDATE nah_remember.semantic_memories
+            SET tx_until = NOW(),
+                valid_until = NOW(),
+                superseded_by = $2,
+                updated_at = NOW()
+            WHERE id = $1 AND tx_until IS NULL
+            """,
+            existing_id,
+            new_id,
+        )
+        # Record the supersession in memory_history for auditability.
+        await conn.execute(
+            """
+            INSERT INTO nah_remember.memory_history
+            (memory_id, version, previous_content, new_content, change_type, changed_by)
+            SELECT $1, COALESCE(MAX(version), 0) + 1, $2, $3, 'update', $4
+            FROM nah_remember.memory_history WHERE memory_id = $1
+            """,
+            existing_id,
+            existing.get("content"),
+            content,
+            agent_id or user_id,
+        )
+
+        if verdict == "CONTRADICT":
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO nah_remember.negative_constraints
+                    (pattern, trigger_context, severity, weight)
+                    VALUES ($1, $2, 'critical', 1.0)
+                    ON CONFLICT (pattern, trigger_context)
+                    DO UPDATE SET hit_count = nah_remember.negative_constraints.hit_count + 1,
+                                  last_hit_at = NOW()
+                    """,
+                    content[:100],
+                    "bitemporal_arrival_contradiction",
+                )
+            except Exception as nc_err:  # noqa: BLE001 — non-blocking dual-write
+                logger.warning(f"CONTRADICT negative_constraint dual-write failed: {nc_err}")
+
+        logger.info(f"Arrival {verdict}: superseded {existing_id} with new memory {new_id}")
+        return {
+            "success": True,
+            "memory_id": str(new_id),
+            "arrival_verdict": verdict,
+            "superseded_by": str(new_id),
+            "superseded_memory_id": str(existing_id),
+            "user_id": user_id,
+            "has_embedding": True,
+        }
 
     # ==================== SESSION MANAGEMENT ====================
 
@@ -902,6 +1163,26 @@ class NahMemoryMCPServer:
             """
 
             async with self.pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT) as conn:
+                # M10-P3b / W3B.2: bitemporal Arrival Path — classify before plain-inserting so a
+                # near-duplicate arrival can CONFIRM / SUPERSEDE / CONTRADICT an existing fact
+                # instead of always minting a new row. Fail-open NEW on any probe error.
+                verdict, existing = await self._arrival_classify(conn, content, embedding_str)
+                if verdict != "NEW" and existing is not None:
+                    return await self._apply_arrival(
+                        conn,
+                        verdict,
+                        existing,
+                        content,
+                        user_id,
+                        agent_id,
+                        memory_type,
+                        category,
+                        tags_arr,
+                        metadata_json,
+                        importance_score,
+                        embedding_str,
+                    )
+
                 result = await conn.fetchrow(
                     query,
                     user_id,
@@ -921,7 +1202,7 @@ class NahMemoryMCPServer:
                     INSERT INTO nah_remember.memory_history
                     (memory_id, version, new_content, change_type, changed_by)
                     VALUES ($1, 1, $2, 'create', $3)
-                """,
+                    """,
                     result["id"],
                     content,
                     agent_id or user_id,

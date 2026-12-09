@@ -136,18 +136,29 @@ CREATE TABLE IF NOT EXISTS nah_remember.semantic_memories (
     reinforcement_score FLOAT DEFAULT 0.0,
     last_retrieved_at TIMESTAMPTZ,
     archived BOOLEAN DEFAULT FALSE,
+    -- Bitemporal validity (M10-P3b / migration 004): valid-time + transaction-time axes.
+    valid_from TIMESTAMPTZ DEFAULT NOW(),
+    valid_until TIMESTAMPTZ,
+    tx_from TIMESTAMPTZ DEFAULT NOW(),
+    tx_until TIMESTAMPTZ,
+    superseded_by UUID REFERENCES nah_remember.semantic_memories(id) ON DELETE SET NULL,
     tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', COALESCE(content, ''))) STORED,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
-);
+    );
 
-CREATE INDEX IF NOT EXISTS idx_semantic_user ON nah_remember.semantic_memories(user_id);
-CREATE INDEX IF NOT EXISTS idx_semantic_agent ON nah_remember.semantic_memories(agent_id);
-CREATE INDEX IF NOT EXISTS idx_semantic_type ON nah_remember.semantic_memories(memory_type);
+    CREATE INDEX IF NOT EXISTS idx_semantic_user ON nah_remember.semantic_memories(user_id);
+    CREATE INDEX IF NOT EXISTS idx_semantic_agent ON nah_remember.semantic_memories(agent_id);
+    CREATE INDEX IF NOT EXISTS idx_semantic_type ON nah_remember.semantic_memories(memory_type);
 CREATE INDEX IF NOT EXISTS idx_semantic_category ON nah_remember.semantic_memories(category);
 CREATE INDEX IF NOT EXISTS idx_semantic_tags ON nah_remember.semantic_memories USING gin (tags);
 CREATE INDEX IF NOT EXISTS idx_semantic_embedding ON nah_remember.semantic_memories USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
 CREATE INDEX IF NOT EXISTS idx_semantic_memories_tsv ON nah_remember.semantic_memories USING gin (tsv);
+-- Active-bitemporal partial index (M10-P3b). ``valid_until > NOW()`` is intentionally excluded
+-- from the predicate: NOW() is STABLE and partial-index predicates require IMMUTABLE functions.
+-- Valid-time expiry is handled by the Sweep Path (stale_sweep.py), which archives lapsed rows.
+CREATE INDEX IF NOT EXISTS idx_semantic_active_bitemporal ON nah_remember.semantic_memories (user_id, valid_from)
+ WHERE archived = FALSE AND tx_until IS NULL;
 
 -- ==================== MEMORY HISTORY (Version Tracking) ====================
 CREATE TABLE IF NOT EXISTS nah_remember.memory_history (
